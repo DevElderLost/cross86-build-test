@@ -17,6 +17,11 @@ on:
         description: "Tag mstorsjo/llvm-mingw"
         required: false
         default: "20261117"
+      enable_lse:
+        description: "Aktifkan LSE (+lse). Biarkan FALSE untuk CPU ARMv8.0 (Snapdragon 662/665/680, Adreno 610), kalau tidak .exe crash SIGILL (c000001d)"
+        required: false
+        default: false
+        type: boolean
       publish_release:
         description: "Buat GitHub Release dari hasil build"
         required: false
@@ -47,6 +52,18 @@ jobs:
           echo "sha8=${sha:0:8}" >> "$GITHUB_OUTPUT"
           echo "cross86 @ $sha"
           ls cross86-src
+
+      - name: Terapkan patch ke source cross86
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          for p in "$GITHUB_WORKSPACE"/patches/*.patch; do
+            if [[ "${{ inputs.enable_lse }}" == "true" && "$p" == *disable-lse* ]]; then
+              echo "skip $(basename "$p") (enable_lse=true)"; continue
+            fi
+            echo "apply $(basename "$p")"
+            git -C cross86-src apply --verbose "$p"
+          done
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -95,13 +112,26 @@ jobs:
           bash scripts/package-winemu-tzst.sh
           tar --zstd -tf "target/packages/cross86-${CROSS86_PACKAGE_VERSION}.tzst"
 
+      - name: Cek instruksi LSE di DLL
+        env:
+          LLVM_MINGW_ROOT: ${{ runner.temp }}/llvm-mingw
+        run: |
+          set -euo pipefail
+          case "${{ inputs.profile }}" in dev) out=debug ;; *) out="${{ inputs.profile }}" ;; esac
+          dll="cross86-src/target/arm64ec-pc-windows-msvc/$out/cross86-arm64ec.dll"
+          n="$("$LLVM_MINGW_ROOT/bin/llvm-objdump" -d "$dll" | grep -Ecw '(ldadd|ldclr|ldeor|ldset|ldsmax|ldsmin|ldumax|ldumin|swp|cas|casp)[abl]*[bh]?' || true)"
+          echo "Instruksi LSE terdeteksi di cross86-arm64ec.dll: $n"
+          if [[ "${{ inputs.enable_lse }}" != "true" && "$n" != "0" ]]; then
+            echo "::warning::Masih ada $n instruksi LSE (mungkin helper outline-atomics yang dijaga deteksi runtime). Cek manual bila masih SIGILL."
+          fi
+
       - name: Buat paket Winlator (.wcp)
         run: |
           set -euo pipefail
           v="${{ steps.src.outputs.sha8 }}"
           mkdir -p dist
           cp cross86-src/target/packages/cross86-"$v".tzst dist/
-          bash scripts/make-wcp.sh "dist/cross86-$v.tzst" "$v" "${{ github.run_number }}" dist
+          bash scripts/make-wcp.sh "dist/cross86-$v.tzst" "$v" "${{ github.run_number }}" dist "${{ inputs.enable_lse && 'lse' || 'nolse' }}"
           (cd dist && sha256sum "cross86-$v.tzst" > "cross86-$v.tzst.sha256")
 
       - uses: actions/upload-artifact@v4
