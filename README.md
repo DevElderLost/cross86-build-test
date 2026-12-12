@@ -1,10 +1,11 @@
 # cross86-build-test
 
-Repo build untuk [asLody/cross86](https://github.com/asLody/cross86) (translator x86/x86-64 → ARM64, Rust)
+Repo build untuk [DevElderLost/cross86-test](https://github.com/DevElderLost/cross86-test) (fork/salinan asLody/cross86) (translator x86/x86-64 → ARM64, Rust)
 supaya bisa dipakai di Winlator-Ludashi sebagai alternatif FEX/Box.
 
 Source cross86 **tidak disalin ke repo ini**: workflow mengunduh tarball dari
-`codeload.github.com/asLody/cross86` pada saat build, jadi ref yang di-build bisa dipilih lewat input.
+`codeload.github.com` pada saat build; repo dan ref bisa dipilih lewat input `cross86_repo` / `cross86_ref`.
+Setelah diunduh, semua `patches/*.patch` diterapkan berurutan.
 
 ## Cara pakai
 1. Actions → **Build cross86 (Winlator package)** → Run workflow (isi `cross86_ref` bila perlu).

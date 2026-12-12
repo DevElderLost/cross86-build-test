@@ -1,0 +1,378 @@
+diff --git a/crates/aarch64-asm/src/encode.rs b/crates/aarch64-asm/src/encode.rs
+index 392c866..d2397e3 100644
+--- a/crates/aarch64-asm/src/encode.rs
++++ b/crates/aarch64-asm/src/encode.rs
+@@ -1065,6 +1065,11 @@ pub fn ldaxp(sf: u32, rt: u32, rt2: u32, rn: u32) -> u32 {
+     0x887F8000 | ((sf & 1) << 30) | (r(rt2) << 10) | (r(rn) << 5) | r(rt)
+ }
+ 
++#[inline(always)]
++pub fn stlxp(sf: u32, rs: u32, rt: u32, rt2: u32, rn: u32) -> u32 {
++    0x8820_8000 | ((sf & 1) << 30) | (r(rs) << 16) | (r(rt2) << 10) | (r(rn) << 5) | r(rt)
++}
++
+ // === Acquire/Release Load/Store ===
+ 
+ #[inline(always)]
+diff --git a/crates/aarch64-codegen/src/compile/lower/memory/atomic.rs b/crates/aarch64-codegen/src/compile/lower/memory/atomic.rs
+index 2e44619..4cd1200 100644
+--- a/crates/aarch64-codegen/src/compile/lower/memory/atomic.rs
++++ b/crates/aarch64-codegen/src/compile/lower/memory/atomic.rs
+@@ -1,6 +1,6 @@
+ use super::super::call::{ContextHelperArgument, emit_context_helper};
+ use super::*;
+-use crate::{AtomicHelper, StateBindings};
++use crate::{Aarch64Features, AtomicHelper, StateBindings};
+ 
+ #[derive(Copy, Clone)]
+ pub(in crate::compile::lower) enum AtomicOp {
+@@ -81,8 +81,15 @@ impl Emitter<'_, '_> {
+ }
+ 
+ impl LowerCtx<'_, '_, '_> {
++    fn has_lse(&self) -> bool {
++        self.emitter.config.features.contains(Aarch64Features::LSE)
++    }
++
+     fn use_atomic_helper(&self, access: MemoryAccess) -> bool {
+-        !self.emitter.config.dynamic_unaligned_tso_patches && needs_alignment_patch(access)
++        // Without FEAT_LSE every LOCK operation goes through the runtime helper,
++        // which uses LL/SC (LDAXR/STLXR) loops compiled by rustc.
++        !self.has_lse()
++            || (!self.emitter.config.dynamic_unaligned_tso_patches && needs_alignment_patch(access))
+     }
+ 
+     fn emit_atomic_helper<B: StateBindings, const N: usize>(
+@@ -157,6 +164,10 @@ impl LowerCtx<'_, '_, '_> {
+         base: Gpr,
+         work: Gpr,
+     ) -> Result<(), CompileError> {
++        if !self.has_lse() {
++            // LDSETAL is an LSE instruction; no probe on ARMv8.0 hosts.
++            return Ok(());
++        }
+         let first = self.position()?;
+         // LDSETALB with a zero source performs an atomic write of the byte's
+         // existing value. Unlike CASALB wzr, wzr, it probes write permission
+@@ -417,6 +428,10 @@ impl LowerCtx<'_, '_, '_> {
+         };
+         emit_move(self.writer(), Width::X64, previous[0], expected[0])?;
+         emit_move(self.writer(), Width::X64, previous[1], expected[1])?;
++        if !self.has_lse() {
++            self.compare_exchange_pair_llsc(access, base, expected, replacement, previous)?;
++            return Ok(previous);
++        }
+         let fault = self.position()?;
+         jit!(self.writer();
+             caspal
+@@ -430,6 +445,58 @@ impl LowerCtx<'_, '_, '_> {
+         Ok(previous)
+     }
+ 
++    /// CMPXCHG16B for hosts without FEAT_LSE (no CASP). Uses an LDAXP/STLXP loop and
++    /// neither touches NZCV nor needs an extra scratch register: the first previous
++    /// register doubles as the STLXP status register.
++    fn compare_exchange_pair_llsc(
++        &mut self,
++        access: MemoryAccess,
++        base: Gpr,
++        expected: [Gpr; 2],
++        replacement: [Gpr; 2],
++        previous: [Gpr; 2],
++    ) -> Result<(), CompileError> {
++        let (p0, p1) = (u32::from(previous[0].index()), u32::from(previous[1].index()));
++        let (r0, r1) = (
++            u32::from(replacement[0].index()),
++            u32::from(replacement[1].index()),
++        );
++        let rn = u32::from(base.index());
++
++        let retry = self.writer().pos();
++        let load = self.position()?;
++        self.emit_word(enc::ldaxp(1, p0, p1, rn))?;
++        self.record_memory(load, MemoryAccessKind::Store, access)?;
++        jit!(self.writer(); eor X(previous[0].index()), X(previous[0].index()), X(expected[0].index()))?;
++        jit!(self.writer(); eor X(previous[1].index()), X(previous[1].index()), X(expected[1].index()))?;
++        let mismatch_low = self.writer().pos();
++        jit!(self.writer(); cbnz X(previous[0].index()), 0_i64)?;
++        let mismatch_high = self.writer().pos();
++        jit!(self.writer(); cbnz X(previous[1].index()), 0_i64)?;
++        // Match: previous[0] is zero here, so it can hold the STLXP status.
++        let store = self.position()?;
++        self.emit_word(enc::stlxp(1, p0, r0, r1, rn))?;
++        self.record_memory(store, MemoryAccessKind::Store, access)?;
++        let retry_branch = self.writer().pos();
++        jit!(self.writer(); cbnz W(previous[0].index()), 0_i64)?;
++        patch_relocation(self.writer(), retry_branch, retry, BranchRelocKind::Cbz19)?;
++        // Success: the old value equals the expected value.
++        emit_move(self.writer(), Width::X64, previous[0], expected[0])?;
++        emit_move(self.writer(), Width::X64, previous[1], expected[1])?;
++        let done_branch = self.writer().pos();
++        jit!(self.writer(); b 0_i64)?;
++        // Mismatch: undo the XOR so previous holds the loaded value.
++        let mismatch = self.writer().pos();
++        patch_relocation(self.writer(), mismatch_low, mismatch, BranchRelocKind::Cbz19)?;
++        patch_relocation(self.writer(), mismatch_high, mismatch, BranchRelocKind::Cbz19)?;
++        jit!(self.writer(); eor X(previous[0].index()), X(previous[0].index()), X(expected[0].index()))?;
++        jit!(self.writer(); eor X(previous[1].index()), X(previous[1].index()), X(expected[1].index()))?;
++        self.emit_word(enc::clrex())?;
++        let done = self.writer().pos();
++        patch_relocation(self.writer(), done_branch, done, BranchRelocKind::B26)?;
++        Ok(())
++    }
++
+     fn reserve_atomic_pairs(
+         &mut self,
+         base: Gpr,
+diff --git a/crates/aarch64-codegen/src/compile/mod.rs b/crates/aarch64-codegen/src/compile/mod.rs
+index 284a19a..eece2f8 100644
+--- a/crates/aarch64-codegen/src/compile/mod.rs
++++ b/crates/aarch64-codegen/src/compile/mod.rs
+@@ -692,6 +692,11 @@ impl Aarch64Features {
+     pub const fn contains(self, other: Self) -> bool {
+         self.0 & other.0 == other.0
+     }
++
++    #[must_use]
++    pub const fn without(self, other: Self) -> Self {
++        Self(self.0 & !other.0)
++    }
+ }
+ 
+ impl CompileConfig {
+diff --git a/crates/backend-aarch64/src/api/mod.rs b/crates/backend-aarch64/src/api/mod.rs
+index 33a24d3..627c08a 100644
+--- a/crates/backend-aarch64/src/api/mod.rs
++++ b/crates/backend-aarch64/src/api/mod.rs
+@@ -162,7 +162,8 @@ impl Aarch64Backend {
+         translation_options: TranslationOptions,
+         code_heap_platform: CodeHeapPlatform,
+     ) -> Self {
+-        let host_features = host_features | HostFeatures::REQUIRED;
++        // LSE is no longer forced on: hosts without FEAT_LSE (ARMv8.0, e.g. Cortex-A53/A73
++        // based Snapdragon 6xx) get LL/SC / helper based atomics instead of SIGILL.
+         let ctx = BackendContext::new(host_features, translation_options, code_heap_platform);
+         Self {
+             cache_namespaces: crate::BUILD_FINGERPRINT
+diff --git a/crates/backend-aarch64/src/compile/abi.rs b/crates/backend-aarch64/src/compile/abi.rs
+index bc6f02e..e269b25 100644
+--- a/crates/backend-aarch64/src/compile/abi.rs
++++ b/crates/backend-aarch64/src/compile/abi.rs
+@@ -1537,6 +1537,9 @@ impl RuntimeAbi {
+                 RegisterSet::EMPTY,
+             ));
+         let mut codegen_features = Aarch64Features::BASELINE;
++        if !features.contains(HostFeatures::LSE) {
++            codegen_features = codegen_features.without(Aarch64Features::LSE);
++        }
+         if features.contains(HostFeatures::RCPC) {
+             codegen_features = codegen_features.union(Aarch64Features::RCPC);
+         }
+diff --git a/crates/runtime/src/helpers/atomic.rs b/crates/runtime/src/helpers/atomic.rs
+index 4ec862c..985981e 100644
+--- a/crates/runtime/src/helpers/atomic.rs
++++ b/crates/runtime/src/helpers/atomic.rs
+@@ -1,6 +1,6 @@
+ #[cfg(any(test, not(any(target_arch = "aarch64", target_arch = "arm64ec"))))]
+ use core::ptr;
+-use core::sync::atomic::{AtomicU64, Ordering, fence};
++use core::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering, fence};
+ 
+ use crate::context::GuestContext;
+ use crate::sync::SpinMutex;
+@@ -149,6 +149,11 @@ pub unsafe fn emulate_atomic_with(
+     exclusive: impl FnOnce(&mut dyn FnMut() -> Option<u64>) -> Option<u64>,
+ ) -> Option<u64> {
+     let end = address.checked_add(size.bytes() as u64 - 1)?;
++    if address & (size.bytes() as u64 - 1) == 0 {
++        // Naturally aligned: plain host atomics are enough. rustc lowers these to
++        // LDAXR/STLXR loops on hosts without FEAT_LSE and to CAS with it.
++        return emulate_aligned(address, size, update);
++    }
+     if address & !15 == end & !15 {
+         return emulate_covering(address, size, update);
+     }
+@@ -161,8 +166,51 @@ pub unsafe fn emulate_atomic_with(
+     })
+ }
+ 
++fn emulate_aligned(address: u64, size: AtomicSize, update: AtomicUpdate) -> Option<u64> {
++    let pointer = usize::try_from(address).ok()?;
++    let mask = size.mask();
++    macro_rules! read_modify_write {
++        ($atomic:ty, $int:ty) => {{
++            // SAFETY: the caller guarantees a writable, naturally aligned operand.
++            let cell = unsafe { <$atomic>::from_ptr(pointer as *mut $int) };
++            let mut old = cell.load(Ordering::Acquire);
++            let result = loop {
++                let Some(updated) = update.desired(u64::from(old), mask) else {
++                    break u64::from(old);
++                };
++                match cell.compare_exchange_weak(
++                    old,
++                    updated as $int,
++                    Ordering::SeqCst,
++                    Ordering::Acquire,
++                ) {
++                    Ok(_) => break u64::from(old),
++                    Err(actual) => old = actual,
++                }
++            };
++            result
++        }};
++    }
++    let old = match size {
++        AtomicSize::Byte => read_modify_write!(AtomicU8, u8),
++        AtomicSize::Word => read_modify_write!(AtomicU16, u16),
++        AtomicSize::Dword => read_modify_write!(AtomicU32, u32),
++        AtomicSize::Qword => read_modify_write!(AtomicU64, u64),
++    };
++    // x86 LOCK operations are full barriers.
++    fence(Ordering::SeqCst);
++    Some(old)
++}
++
+ #[cfg(any(target_arch = "aarch64", target_arch = "arm64ec"))]
+ fn emulate_covering(address: u64, size: AtomicSize, update: AtomicUpdate) -> Option<u64> {
++    let old = emulate_covering_inner(address, size, update);
++    fence(Ordering::SeqCst);
++    old
++}
++
++#[cfg(any(target_arch = "aarch64", target_arch = "arm64ec"))]
++fn emulate_covering_inner(address: u64, size: AtomicSize, update: AtomicUpdate) -> Option<u64> {
+     let base = usize::try_from(address & !15).ok()?;
+     let shift = u32::try_from((address & 15) * 8).ok()?;
+     let value_mask = u128::from(size.mask());
+@@ -184,25 +232,40 @@ fn emulate_covering(address: u64, size: AtomicSize, update: AtomicUpdate) -> Opt
+ 
+ #[cfg(any(target_arch = "aarch64", target_arch = "arm64ec"))]
+ fn compare_exchange_128(address: usize, expected: u128, desired: u128) -> u128 {
+-    let mut expected_low = expected as u64;
+-    let mut expected_high = (expected >> 64) as u64;
++    let expected_low = expected as u64;
++    let expected_high = (expected >> 64) as u64;
+     let desired_low = desired as u64;
+     let desired_high = (desired >> 64) as u64;
++    let actual_low: u64;
++    let actual_high: u64;
+     unsafe {
+-        // SAFETY: cross86 requires ARMv8.1-A LSE and the workspace enables
+-        // `+lse` for every supported AArch64 build.
++        // SAFETY: `address` is 16-byte aligned and writable (the JIT probed it).
++        // LDAXP/STLXP is baseline ARMv8.0, so this also runs on CPUs without
++        // FEAT_LSE where CASPAL would raise SIGILL.
+         core::arch::asm!(
+-            ".arch armv8.1-a+lse",
+-            "caspal x0, x1, x2, x3, [x4]",
+-            inout("x0") expected_low,
+-            inout("x1") expected_high,
+-            in("x2") desired_low,
+-            in("x3") desired_high,
+-            in("x4") address,
++            "2:",
++            "ldaxp {old_lo}, {old_hi}, [{addr}]",
++            "cmp {old_lo}, {exp_lo}",
++            "ccmp {old_hi}, {exp_hi}, #0, eq",
++            "b.ne 3f",
++            "stlxp {status:w}, {new_lo}, {new_hi}, [{addr}]",
++            "cbnz {status:w}, 2b",
++            "b 4f",
++            "3:",
++            "clrex",
++            "4:",
++            addr = in(reg) address,
++            exp_lo = in(reg) expected_low,
++            exp_hi = in(reg) expected_high,
++            new_lo = in(reg) desired_low,
++            new_hi = in(reg) desired_high,
++            old_lo = out(reg) actual_low,
++            old_hi = out(reg) actual_high,
++            status = out(reg) _,
+             options(nostack),
+         );
+     }
+-    u128::from(expected_low) | (u128::from(expected_high) << 64)
++    u128::from(actual_low) | (u128::from(actual_high) << 64)
+ }
+ 
+ #[cfg(not(any(target_arch = "aarch64", target_arch = "arm64ec")))]
+diff --git a/crates/windows-aarch64/src/lib.rs b/crates/windows-aarch64/src/lib.rs
+index 4c6f44a..482c8f7 100644
+--- a/crates/windows-aarch64/src/lib.rs
++++ b/crates/windows-aarch64/src/lib.rs
+@@ -93,6 +93,30 @@ pub fn host_features() -> HostFeatures {
+     features
+ }
+ 
++/// Reads the Linux `/proc/cpuinfo` that Wine exposes and reports whether every core
++/// lists the `atomics` (FEAT_LSE) feature. Returns `None` when the file or its
++/// `Features` lines are unavailable, so callers can keep the registry result.
++#[must_use]
++pub fn cpuinfo_has_atomics() -> Option<bool> {
++    let path: alloc::vec::Vec<u16> = r"\??\unix\proc\cpuinfo".encode_utf16().collect();
++    let bytes = config::read_file(&path, 1024 * 1024).ok()??;
++    let text = core::str::from_utf8(&bytes).ok()?;
++    let mut seen = false;
++    for line in text.lines() {
++        let Some((name, value)) = line.split_once(':') else {
++            continue;
++        };
++        if name.trim() != "Features" {
++            continue;
++        }
++        seen = true;
++        if !value.split_whitespace().any(|flag| flag == "atomics") {
++            return Some(false);
++        }
++    }
++    seen.then_some(true)
++}
++
+ struct HostRegisters {
+     isar0: u64,
+     pfr0: u64,
+diff --git a/frontends/frontend-arm64ec/src/cpu.rs b/frontends/frontend-arm64ec/src/cpu.rs
+index 15882f6..c2e5490 100644
+--- a/frontends/frontend-arm64ec/src/cpu.rs
++++ b/frontends/frontend-arm64ec/src/cpu.rs
+@@ -138,6 +138,18 @@ pub fn host_features(is_wine: bool) -> HostFeatures {
+         | HostFeatures::FMA3
+         | HostFeatures::RDRAND;
+     features.remove(HostFeatures::AFP);
++    if is_wine {
++        // The registry copy of ID_AA64ISAR0_EL1 is missing or unreliable under Wine on
++        // Android; /proc/cpuinfo is authoritative for FEAT_LSE.
++        match windows_aarch64::cpuinfo_has_atomics() {
++            Some(true) => features |= HostFeatures::LSE,
++            Some(false) => {
++                features.remove(HostFeatures::LSE);
++                features.remove(HostFeatures::LSE2);
++            }
++            None => {}
++        }
++    }
+     if is_wine && features.contains(HostFeatures::RCPC2) {
+         features |= wine_cpu_tuning().unwrap_or(HostFeatures::AVOID_LDAPUR);
+     }
+diff --git a/frontends/frontend-wow64/src/cpu.rs b/frontends/frontend-wow64/src/cpu.rs
+index 556eb4b..2eaeedd 100644
+--- a/frontends/frontend-wow64/src/cpu.rs
++++ b/frontends/frontend-wow64/src/cpu.rs
+@@ -138,6 +138,16 @@ pub fn host_features() -> HostFeatures {
+     if native.contains(HostFeatures::NATIVE_RNG) {
+         features |= HostFeatures::RDRAND | HostFeatures::RDSEED;
+     }
++    if crate::ntdll::unix_call_dispatcher().is_some() {
++        match windows_aarch64::cpuinfo_has_atomics() {
++            Some(true) => features |= HostFeatures::LSE,
++            Some(false) => {
++                features.remove(HostFeatures::LSE);
++                features.remove(HostFeatures::LSE2);
++            }
++            None => {}
++        }
++    }
+     if crate::ntdll::unix_call_dispatcher().is_some() && features.contains(HostFeatures::RCPC2) {
+         features |= wine_cpu_tuning().unwrap_or(HostFeatures::AVOID_LDAPUR);
+     }

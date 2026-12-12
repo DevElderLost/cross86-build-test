@@ -3,8 +3,12 @@ name: Build cross86 (Winlator package)
 on:
   workflow_dispatch:
     inputs:
+      cross86_repo:
+        description: "Repo source cross86 (owner/nama)"
+        required: false
+        default: DevElderLost/cross86-test
       cross86_ref:
-        description: "Branch / tag / commit asLody/cross86 yang di-build"
+        description: "Branch / tag / commit dari repo source yang di-build"
         required: false
         default: main
       profile:
@@ -45,18 +49,21 @@ jobs:
         run: |
           set -euo pipefail
           ref="${{ inputs.cross86_ref }}"
-          sha="$(git ls-remote https://github.com/asLody/cross86 "$ref" "refs/heads/$ref" "refs/tags/$ref" | awk 'NR==1{print $1}')"
+          repo="${{ inputs.cross86_repo }}"
+          sha="$(git ls-remote "https://github.com/$repo" "$ref" "refs/heads/$ref" "refs/tags/$ref" | awk 'NR==1{print $1}')"
           [[ -n "$sha" ]] || sha="$ref"   # commit sha langsung
           mkdir -p cross86-src
-          curl -fsSL "https://codeload.github.com/asLody/cross86/tar.gz/$sha" | tar -xz --strip-components=1 -C cross86-src
+          curl -fsSL "https://codeload.github.com/$repo/tar.gz/$sha" | tar -xz --strip-components=1 -C cross86-src
           echo "sha8=${sha:0:8}" >> "$GITHUB_OUTPUT"
-          echo "cross86 @ $sha"
+          echo "$repo @ $sha"
           ls cross86-src
 
       - name: Terapkan patch ke source cross86
         run: |
           set -euo pipefail
           shopt -s nullglob
+          # Tanpa .git sendiri, "git apply" di subfolder repo ini melewati patch diam-diam (exit 0).
+          git -C cross86-src init -q
           for p in "$GITHUB_WORKSPACE"/patches/*.patch; do
             if [[ "${{ inputs.enable_lse }}" == "true" && "$p" == *disable-lse* ]]; then
               echo "skip $(basename "$p") (enable_lse=true)"; continue
