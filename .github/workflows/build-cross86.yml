@@ -121,6 +121,13 @@ jobs:
           dll="cross86-src/target/arm64ec-pc-windows-msvc/$out/cross86-arm64ec.dll"
           n="$("$LLVM_MINGW_ROOT/bin/llvm-objdump" -d "$dll" | grep -Ecw '(ldadd|ldclr|ldeor|ldset|ldsmax|ldsmin|ldumax|ldumin|swp|cas|casp)[abl]*[bh]?' || true)"
           echo "Instruksi LSE terdeteksi di cross86-arm64ec.dll: $n"
+          if [[ "$n" != "0" ]]; then
+            echo "--- lokasi instruksi (alamat + simbol terdekat) ---"
+            "$LLVM_MINGW_ROOT/bin/llvm-objdump" -d "$dll" | awk '
+              /^[0-9a-f]+ <.*>:/ { fn=$0 }
+              /[[:space:]](ldadd|ldclr|ldeor|ldset|ldsmax|ldsmin|ldumax|ldumin|swp|cas|casp)[abl]*[bh]?[[:space:]]/ { print fn "  =>  " $0 }
+            ' | head -40
+          fi
           if [[ "${{ inputs.enable_lse }}" != "true" && "$n" != "0" ]]; then
             echo "::warning::Masih ada $n instruksi LSE (mungkin helper outline-atomics yang dijaga deteksi runtime). Cek manual bila masih SIGILL."
           fi
