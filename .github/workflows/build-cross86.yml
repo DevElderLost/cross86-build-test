@@ -1,0 +1,119 @@
+name: Build cross86 (Winlator package)
+
+on:
+  workflow_dispatch:
+    inputs:
+      cross86_ref:
+        description: "Branch / tag / commit asLody/cross86 yang di-build"
+        required: false
+        default: main
+      profile:
+        description: "Profil cargo"
+        required: false
+        default: release
+        type: choice
+        options: [release, release-dev]
+      llvm_mingw_tag:
+        description: "Tag mstorsjo/llvm-mingw"
+        required: false
+        default: "20261117"
+      publish_release:
+        description: "Buat GitHub Release dari hasil build"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unduh tarball cross86 (codeload)
+        id: src
+        run: |
+          set -euo pipefail
+          ref="${{ inputs.cross86_ref }}"
+          sha="$(git ls-remote https://github.com/asLody/cross86 "$ref" "refs/heads/$ref" "refs/tags/$ref" | awk 'NR==1{print $1}')"
+          [[ -n "$sha" ]] || sha="$ref"   # commit sha langsung
+          mkdir -p cross86-src
+          curl -fsSL "https://codeload.github.com/asLody/cross86/tar.gz/$sha" | tar -xz --strip-components=1 -C cross86-src
+          echo "sha8=${sha:0:8}" >> "$GITHUB_OUTPUT"
+          echo "cross86 @ $sha"
+          ls cross86-src
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: arm64ec-pc-windows-msvc,aarch64-pc-windows-msvc,aarch64-pc-windows-gnullvm
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: cross86-src
+          key: cross86-${{ inputs.profile }}
+
+      - name: Install zstd + xz
+        run: sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends zstd xz-utils
+
+      - name: Cache LLVM-MinGW
+        id: cache-llvm
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/llvm-mingw
+          key: llvm-mingw-ubuntu-22.04-x86_64-${{ inputs.llvm_mingw_tag }}
+
+      - name: Install LLVM-MinGW
+        if: steps.cache-llvm.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          tag="${{ inputs.llvm_mingw_tag }}"
+          dir="llvm-mingw-${tag}-ucrt-ubuntu-22.04-x86_64"
+          mkdir -p "$RUNNER_TEMP/llvm-mingw"
+          curl -fsSL "https://github.com/mstorsjo/llvm-mingw/releases/download/${tag}/${dir}.tar.xz" \
+            | tar -xJ --strip-components=1 -C "$RUNNER_TEMP/llvm-mingw"
+
+      - name: Build + package DLL (arm64ec, wow64, cache-service)
+        working-directory: cross86-src
+        env:
+          LLVM_MINGW_ROOT: ${{ runner.temp }}/llvm-mingw
+          PROFILE: ${{ inputs.profile }}
+          CROSS86_PACKAGE_VERSION: ${{ steps.src.outputs.sha8 }}
+        run: |
+          set -euo pipefail
+          export PATH="$LLVM_MINGW_ROOT/bin:$PATH"
+          export CC_arm64ec_pc_windows_msvc="$LLVM_MINGW_ROOT/bin/arm64ec-w64-mingw32-clang"
+          export AR_arm64ec_pc_windows_msvc="$LLVM_MINGW_ROOT/bin/llvm-lib"
+          export ARFLAGS_arm64ec_pc_windows_msvc="/machine:arm64ec"
+          export CC_aarch64_pc_windows_msvc="$LLVM_MINGW_ROOT/bin/aarch64-w64-mingw32-clang"
+          export AR_aarch64_pc_windows_msvc="$LLVM_MINGW_ROOT/bin/llvm-lib"
+          export ARFLAGS_aarch64_pc_windows_msvc="/machine:arm64"
+          bash scripts/package-winemu-tzst.sh
+          tar --zstd -tf "target/packages/cross86-${CROSS86_PACKAGE_VERSION}.tzst"
+
+      - name: Buat paket Winlator (.wcp)
+        run: |
+          set -euo pipefail
+          v="${{ steps.src.outputs.sha8 }}"
+          mkdir -p dist
+          cp cross86-src/target/packages/cross86-"$v".tzst dist/
+          bash scripts/make-wcp.sh "dist/cross86-$v.tzst" "$v" "${{ github.run_number }}" dist
+          (cd dist && sha256sum "cross86-$v.tzst" > "cross86-$v.tzst.sha256")
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cross86-winlator
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Release
+        if: inputs.publish_release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: cross86-${{ steps.src.outputs.sha8 }}-r${{ github.run_number }}
+          name: cross86 ${{ steps.src.outputs.sha8 }}
+          files: dist/*

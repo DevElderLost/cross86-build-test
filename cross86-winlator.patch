@@ -1,0 +1,295 @@
+--- a/app/src/main/java/com/winlator/cmod/container/Container.java
++++ b/app/src/main/java/com/winlator/cmod/container/Container.java
+@@ -31,6 +31,26 @@
+     public static final String DEFAULT_GRAPHICS_DRIVER = "wrapper";
+     public static final String DEFAULT_AUDIO_DRIVER = "pulse-audio-gn";
+     public static final String DEFAULT_EMULATOR = "FEXCore";
++    public static final String EMULATOR_CROSS86 = "Cross86";
++
++    public static boolean isCross86Emulator(String emulator) {
++        return EMULATOR_CROSS86.equalsIgnoreCase(emulator);
++    }
++
++    /** Nilai pilihan UI ("FEXCore"/"WOWBox64"/"Cross86") -> nilai yang disimpan di container. */
++    public static String toStoredEmulator(String uiChoice) {
++        if ("FEXCore".equalsIgnoreCase(uiChoice)) return "FEXCore";
++        if (isCross86Emulator(uiChoice)) return EMULATOR_CROSS86;
++        return "Box64";
++    }
++
++    /** Nilai yang disimpan -> pilihan UI pada Wine ARM64EC. */
++    public static String toUiEmulator(String stored, boolean arm64) {
++        if (!arm64) return "Box64";
++        if ("FEXCore".equalsIgnoreCase(stored)) return "FEXCore";
++        if (isCross86Emulator(stored)) return EMULATOR_CROSS86;
++        return "WOWBox64";
++    }
+     public static final String DEFAULT_DXWRAPPER = "dxvk+vkd3d";
+     public static final String DEFAULT_DXWRAPPERCONFIG = "version=" + DefaultVersion.DXVK + ",framerate=0,async=0,asyncCache=0" + ",vkd3dVersion=" + DefaultVersion.VKD3D + ",vkd3dLevel=12_1" + ",ddrawrapper=" + Container.DEFAULT_DDRAWRAPPER + ",csmt=3" + ",gpuName=NVIDIA GeForce GTX 480" + ",videoMemorySize=2048" + ",strict_shader_math=1" + ",OffscreenRenderingMode=fbo" + ",renderer=gl";
+     public static final String DEFAULT_GRAPHICSDRIVERCONFIG =
+--- a/app/src/main/java/com/winlator/cmod/contents/ContentProfile.java
++++ b/app/src/main/java/com/winlator/cmod/contents/ContentProfile.java
+@@ -25,7 +25,8 @@
+         CONTENT_TYPE_VKD3D("VKD3D"),
+         CONTENT_TYPE_BOX64("Box64"),
+         CONTENT_TYPE_WOWBOX64("WOWBox64"),
+-        CONTENT_TYPE_FEXCORE("FEXCore");
++        CONTENT_TYPE_FEXCORE("FEXCore"),
++        CONTENT_TYPE_CROSS86("Cross86");
+ 
+         final String typeName;
+ 
+--- a/app/src/main/java/com/winlator/cmod/contents/ContentsManager.java
++++ b/app/src/main/java/com/winlator/cmod/contents/ContentsManager.java
+@@ -40,6 +40,11 @@
+             "${libdir}/wine/aarch64-unix/libwow64fex.so",
+             "${libdir}/wine/aarch64-unix/libarm64ecfex.so"
+     };
++    public static final String[] CROSS86_TRUST_FILES = {
++            "${system32}/cross86-arm64ec.dll",
++            "${system32}/cross86-wow64.dll",
++            "${system32}/cross86-cache-service.exe"
++    };
+     private Map<String, String> dirTemplateMap;
+     private Map<ContentProfile.ContentType, List<String>> trustedFilesMap;
+ 
+@@ -380,6 +385,7 @@
+                     case CONTENT_TYPE_BOX64 -> BOX64_TRUST_FILES;
+                     case CONTENT_TYPE_WOWBOX64 -> WOWBOX64_TRUST_FILES;
+                     case CONTENT_TYPE_FEXCORE -> FEXCORE_TRUST_FILES;
++                    case CONTENT_TYPE_CROSS86 -> CROSS86_TRUST_FILES;
+                     default -> new String[0];
+                 };
+                 for (String path : paths) pathList.add(Paths.get(getPathFromTemplate(path)).toAbsolutePath().normalize().toString());
+--- a/app/src/main/java/com/winlator/cmod/ui/container/ContainerEditorV2.kt
++++ b/app/src/main/java/com/winlator/cmod/ui/container/ContainerEditorV2.kt
+@@ -367,7 +367,7 @@
+     LaunchedEffect(arm64, editing?.id) {
+         if (editing == null) {
+             if (arm64) {
+-                if (state.emulator != "FEXCore" && state.emulator != "WOWBox64") state.emulator = "FEXCore"
++                if (state.emulator != "FEXCore" && state.emulator != "WOWBox64" && state.emulator != "Cross86") state.emulator = "FEXCore"
+                 if (state.boxVersion == DefaultVersion.BOX64) state.boxVersion = DefaultVersion.WOWBOX64
+             } else {
+                 state.emulator = "Box64"
+@@ -480,7 +480,7 @@
+         container.putExtra("oboeApi", state.oboeApi)
+         container.putExtra("oboeAdaptive", if (state.oboeAdaptive) "1" else "0")
+         container.putExtra("oboeExclusive", if (state.oboeExclusive) "1" else "0")
+-        container.setEmulator(if (arm64) if (state.emulator == "FEXCore") "FEXCore" else "Box64" else "Box64")
++        container.setEmulator(if (arm64) com.winlator.cmod.container.Container.toStoredEmulator(state.emulator) else "Box64")
+         container.setWinComponents(serializeContainerComponentsV2(state.components))
+         container.setShowFPS(state.hudMode != 0)
+         container.setFullscreenStretched(state.fullscreen)
+@@ -538,7 +538,7 @@
+                 put("dxwrapper", state.wrapper)
+                 put("dxwrapperConfig", state.wrapperConfig)
+                 put("audioDriver", state.audio)
+-                put("emulator", if (arm64) if (state.emulator == "FEXCore") "FEXCore" else "Box64" else "Box64")
++                put("emulator", if (arm64) com.winlator.cmod.container.Container.toStoredEmulator(state.emulator) else "Box64")
+                 put("wincomponents", serializeContainerComponentsV2(state.components))
+                 put("drives", state.drives)
+                 put("showFPS", state.hudMode != 0)
+@@ -1037,7 +1037,7 @@
+             }
+             SettingsCard {
+                 if (arm64) {
+-                    SettingChoice("32-bit Emulator", s.emulator, listOf("FEXCore", "WOWBox64")) { s.emulator = it }
++                    SettingChoice(if (s.emulator == "Cross86") "Emulator (32 + 64-bit)" else "32-bit Emulator", s.emulator, listOf("FEXCore", "WOWBox64", "Cross86")) { s.emulator = it }
+                     catalog?.let { c ->
+                         SettingsDivider()
+                         SettingInstallChoice("FEXCore Version", s.fexVersion, c.fex, installing, "FEXCore", { v ->
+--- a/app/src/main/java/com/winlator/cmod/ui/container/ContainerRuntimePane.kt
++++ b/app/src/main/java/com/winlator/cmod/ui/container/ContainerRuntimePane.kt
+@@ -109,7 +109,7 @@
+     var videoMemory by remember { mutableStateOf(readConfig(wrapperConfig, "videoMemorySize", ',').ifBlank { "2048" }) }
+ 
+     var emulator by remember {
+-        mutableStateOf(if (!arm64) "Box64" else if (container.getEmulator().equals("FEXCore", true)) "FEXCore" else "WOWBox64")
++        mutableStateOf(com.winlator.cmod.container.Container.toUiEmulator(container.getEmulator(), arm64))
+     }
+     var fexVersion by remember { mutableStateOf(container.getFEXCoreVersion().orEmpty()) }
+     var boxVersion by remember { mutableStateOf(container.getBox64Version().orEmpty()) }
+@@ -276,8 +276,8 @@
+                 Text("Runtime", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp))
+                 SettingsDivider()
+                 if (arm64) {
+-                    SettingChoice("32-bit Emulator", emulator, listOf("FEXCore", "WOWBox64")) {
+-                        emulator = it; container.setEmulator(if (it == "FEXCore") "FEXCore" else "Box64"); container.saveData()
++                    SettingChoice(if (emulator == "Cross86") "Emulator (32 + 64-bit)" else "32-bit Emulator", emulator, listOf("FEXCore", "WOWBox64", "Cross86")) {
++                        emulator = it; container.setEmulator(com.winlator.cmod.container.Container.toStoredEmulator(it)); container.saveData()
+                     }
+                     catalog?.let { c ->
+                         SettingsDivider(); SettingInstallChoice("FEXCore Version", fexVersion, c.fex, installing, "FEXCore", { v -> installRuntime("FEXCore", v) { fexVersion = it; container.setFEXCoreVersion(it); container.saveData() } }) { fexVersion = it; container.setFEXCoreVersion(it); container.saveData() }
+--- a/app/src/main/java/com/winlator/cmod/ui/container/ContainerSectionComposeHost.kt
++++ b/app/src/main/java/com/winlator/cmod/ui/container/ContainerSectionComposeHost.kt
+@@ -534,9 +534,9 @@
+                                 ChoiceSetting(
+                                     Icons.Outlined.Memory,
+                                     "32-bit Emulator",
+-                                    if (emulator.equals("FEXCore", true)) "FEXCore" else "WOWBox64",
+-                                    arrayOf("FEXCore", "WOWBox64")
+-                                ) { emulator = if (it.equals("WOWBox64", true)) "Box64" else "FEXCore" }
++                                    if (emulator.equals("FEXCore", true)) "FEXCore" else if (emulator.equals("Cross86", true)) "Cross86" else "WOWBox64",
++                                    arrayOf("FEXCore", "WOWBox64", "Cross86")
++                                ) { emulator = com.winlator.cmod.container.Container.toStoredEmulator(it) }
+                             } else {
+                                 ReadOnlySetting(
+                                     icon = Icons.Outlined.Memory,
+--- a/app/src/main/java/com/winlator/cmod/ui/container/ContainerVideoCompatibilityInline.kt
++++ b/app/src/main/java/com/winlator/cmod/ui/container/ContainerVideoCompatibilityInline.kt
+@@ -144,7 +144,7 @@
+     val wineInfo = remember(container.getWineVersion()) { WineInfo.fromIdentifier(context, contents, container.getWineVersion()) }
+     val arm64 = wineInfo.isArm64EC()
+ 
+-    var emulator32 by remember { mutableStateOf(if (container.getEmulator().equals("FEXCore", true)) "FEXCore" else "WOWBox64") }
++    var emulator32 by remember { mutableStateOf(com.winlator.cmod.container.Container.toUiEmulator(container.getEmulator(), true)) }
+     var boxVersion by remember { mutableStateOf(container.getBox64Version().orEmpty().ifBlank { DefaultVersion.BOX64 }) }
+     var fexVersion by remember { mutableStateOf(container.getFEXCoreVersion().orEmpty().ifBlank { DefaultVersion.FEXCORE }) }
+     var boxPreset by remember { mutableStateOf(container.getBox64Preset()) }
+@@ -163,7 +163,7 @@
+         if (arm64) {
+             VCReadOnly("64-bit Emulator", "FEXCore")
+             VCDivider()
+-            VCChoice("32-bit Emulator", emulator32, arrayOf("FEXCore", "WOWBox64")) { emulator32 = it }
++            VCChoice("32-bit Emulator", emulator32, arrayOf("FEXCore", "WOWBox64", "Cross86")) { emulator32 = it }
+             VCDivider()
+             VCDownloadChoice("FEXCore Version", fexVersion, fexVersions, installedFex, "FEXCore", callbacks) { fexVersion = it }
+             VCDivider()
+@@ -187,7 +187,7 @@
+             Text("Manage installed versions")
+         }
+         VCSave {
+-            container.setEmulator(if (arm64 && emulator32 == "FEXCore") "FEXCore" else "Box64")
++            container.setEmulator(if (arm64) com.winlator.cmod.container.Container.toStoredEmulator(emulator32) else "Box64")
+             container.setBox64Version(boxVersion)
+             container.setBox64Preset(boxPreset)
+             container.setFEXCoreVersion(fexVersion)
+--- a/app/src/main/java/com/winlator/cmod/ui/shortcut/ShortcutEditorV2.kt
++++ b/app/src/main/java/com/winlator/cmod/ui/shortcut/ShortcutEditorV2.kt
+@@ -240,7 +240,7 @@
+     var videoMemory by mutableStateOf(readConfig(wrapperConfig, "videoMemorySize", ',').ifBlank { "2048" })
+ 
+     private val emulatorRaw = StringUtils.parseIdentifier(shortcut.getExtra("emulator", container.getEmulator()))
+-    var emulator by mutableStateOf(if (!arm64) "Box64" else if (emulatorRaw.equals("FEXCore", true)) "FEXCore" else "WOWBox64")
++    var emulator by mutableStateOf(com.winlator.cmod.container.Container.toUiEmulator(emulatorRaw, arm64))
+     var fexVersion by mutableStateOf(shortcut.getExtra("fexcoreVersion", container.getFEXCoreVersion().orEmpty()))
+     var boxVersion by mutableStateOf(shortcut.getExtra("box64Version", container.getBox64Version().orEmpty()))
+     var fexPreset by mutableStateOf(shortcut.getExtra("fexcorePreset", container.getFEXCorePreset()))
+@@ -1186,8 +1186,8 @@
+             }
+             SettingsCard {
+                 if (s.arm64) {
+-                    SettingChoice("32-bit Emulator", s.emulator, listOf("FEXCore", "WOWBox64")) {
+-                        s.emulator = it; s.extra("emulator", if (it == "FEXCore") "FEXCore" else "Box64")
++                    SettingChoice(if (s.emulator == "Cross86") "Emulator (32 + 64-bit)" else "32-bit Emulator", s.emulator, listOf("FEXCore", "WOWBox64", "Cross86")) {
++                        s.emulator = it; s.extra("emulator", com.winlator.cmod.container.Container.toStoredEmulator(it))
+                     }
+                     catalog?.let { c ->
+                         SettingsDivider()
+--- a/app/src/main/java/com/winlator/cmod/xenvironment/components/GuestProgramLauncherComponent.java
++++ b/app/src/main/java/com/winlator/cmod/xenvironment/components/GuestProgramLauncherComponent.java
+@@ -24,6 +24,7 @@
+ import com.winlator.cmod.core.ProcessHelper;
+ import com.winlator.cmod.core.TarCompressorUtils;
+ import com.winlator.cmod.core.WineInfo;
++import com.winlator.cmod.core.WineRegistryEditor;
+ import com.winlator.cmod.fexcore.FEXCoreManager;
+ import com.winlator.cmod.fexcore.FEXCorePreset;
+ import com.winlator.cmod.fexcore.FEXCorePresetManager;
+@@ -200,15 +201,72 @@
+     @Override
+     public void start() {
+         synchronized (lock) {
+-            if (wineInfo.isArm64EC())
++            if (wineInfo.isArm64EC()) {
+                 extractEmulatorsDlls();
+-            else
++                prepareCross86();
++            } else
+                 extractBox64Files();
+             checkDependencies();
+             pid = execGuestProgram();
+         }
+     }
+ 
++    private static final String CROSS86_KEY_AMD64 = "Software\\Microsoft\\Wow64\\amd64";
++    private static final String CROSS86_KEY_X86 = "Software\\Microsoft\\Wow64\\x86";
++    private boolean cross86Active = false;
++
++    private String selectedEmulator() {
++        String emulator = container.getEmulator();
++        if (shortcut != null) emulator = shortcut.getExtra("emulator", container.getEmulator());
++        return emulator;
++    }
++
++    private ContentProfile resolveLatestCross86Profile() {
++        ContentProfile best = null;
++        for (ContentProfile profile : contentsManager.getInstalledProfiles(ContentProfile.ContentType.CONTENT_TYPE_CROSS86)) {
++            if (best == null || profile.verCode > best.verCode) best = profile;
++        }
++        return best;
++    }
++
++    /**
++     * Cross86 menggantikan FEX/Box untuk 64-bit (ARM64EC) dan 32-bit (WoW64) sekaligus.
++     * Wine memilih DLL emulator lewat registry HKLM\Software\Microsoft\Wow64\{amd64,x86};
++     * bila Cross86 tidak dipilih (atau belum terpasang) nilai itu dihapus supaya kembali ke default FEX.
++     */
++    private void prepareCross86() {
++        boolean wanted = Container.isCross86Emulator(selectedEmulator());
++        cross86Active = false;
++
++        if (wanted) {
++            ContentProfile profile = resolveLatestCross86Profile();
++            if (profile == null) {
++                Log.e("GuestProgramLauncherComponent", "Cross86 dipilih tetapi belum ada paket Cross86 terpasang; kembali ke FEXCore");
++            } else if (contentsManager.isContentApplied(profile) || contentsManager.applyContent(profile)) {
++                cross86Active = true;
++                Log.d("GuestProgramLauncherComponent", "Cross86 aktif: " + profile.verName + " (" + profile.verCode + ")");
++            } else {
++                Log.e("GuestProgramLauncherComponent", "Gagal memasang file Cross86; kembali ke FEXCore");
++            }
++        }
++
++        boolean marked = "1".equals(container.getExtra("cross86Registry", "0"));
++        if (!cross86Active && !marked) return;
++
++        File systemReg = new File(container.getRootDir(), ".wine/system.reg");
++        try (WineRegistryEditor registryEditor = new WineRegistryEditor(systemReg)) {
++            if (cross86Active) {
++                registryEditor.setStringValue(CROSS86_KEY_AMD64, null, "cross86-arm64ec.dll");
++                registryEditor.setStringValue(CROSS86_KEY_X86, null, "cross86-wow64.dll");
++            } else {
++                registryEditor.removeValue(CROSS86_KEY_AMD64, null);
++                registryEditor.removeValue(CROSS86_KEY_X86, null);
++            }
++        }
++        container.putExtra("cross86Registry", cross86Active ? "1" : "0");
++        container.saveData();
++    }
++
+     private String checkDependencies() {
+         String curlPath = environment.getImageFs().getRootDir().getPath() + "/usr/lib/libXau.so";
+         String lddCommand = "ldd " + curlPath;
+@@ -550,7 +608,9 @@
+         else {
+             if (wineInfo.isArm64EC()) {
+                 command = winePath + "/" + guestExecutable;
+-                if (emulator.toLowerCase().equals("fexcore"))
++                if (cross86Active)
++                    execEnvVars.put("HODLL", "cross86-wow64.dll");
++                else if (emulator.toLowerCase().equals("fexcore") || Container.isCross86Emulator(emulator))
+                     execEnvVars.put("HODLL", "libwow64fex.dll");
+                 else
+                     execEnvVars.put("HODLL", "wowbox64.dll");
+--- a/app/src/main/res/values/arrays.xml
++++ b/app/src/main/res/values/arrays.xml
+@@ -310,6 +310,7 @@
+     <string-array name="emulator_entries">
+         <item>FEXCore</item>
+         <item>Box64</item>
++        <item>Cross86</item>
+     </string-array>
+     <string-array name="wine_entries">
+         <item>proton-9.0-arm64ec</item>
